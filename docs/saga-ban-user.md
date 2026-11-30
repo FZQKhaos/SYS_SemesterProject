@@ -1,156 +1,168 @@
-# Saga: Banning a user mid-conversation (Bizcord)
+# Saga: ban af en bruger midt i en samtale (Bizcord)
 
-> **Note:** This document describes the Task 01 design. In Task 02 the ban flow was rebuilt as an orchestrated Rebus saga, see `saga-task02.md`. The steps, events and failure handling below still apply. The state tracking and the compensation described here are now done by `BanSaga`.
+> **Status:** Dokumentet er scenariet og analysen fra Task 01, hvor ban var designet som **choreography**. I Task 02 blev forløbet bygget om til en **orchestrated saga med Rebus**, og det er den, koden bruger nu. Trin, events og fejlhåndtering nedenfor er opdateret til den nuværende kode, hvor de beskriver implementeringen. Se [saga-task02.md](saga-task02.md) for design, kørsel, testresultater og begrænsninger.
 
-Task 01 – Saga Workflow Scenarios. Scenario chosen: **"A user gets banned mid-conversation"**.
+Task 01: Saga Workflow Scenarios. Valgt scenarie: **"A user gets banned mid-conversation"**.
 
-## 1. Scope
+## 1. Afgrænsning
 
-Bizcord is a Discord-like platform. Our bounded context is **Profiles**. The scenario spans contexts from `docs/analysis-and-design.md`. The scenario text names three responsibilities, and this is how they map to our code:
+Bizcord er en Discord-lignende platform. Vores bounded context er **Profiles**. Scenariet går på tværs af contexts i [analysis-and-design.md](analysis-and-design.md). Opgaveteksten nævner tre ansvarsområder:
 
-| Scenario responsibility | Context | Owner | In this repo |
+| Ansvar i scenariet | Context | Ejer | I dette repo |
 |---|---|---|---|
-| User Management: mark banned + invalidate sessions | Profiles | Our team | `apps/Profile-Microservice` (real) + `SessionWorker` (stub) |
-| Channel: remove from channels + system message | Servers (memberships), Messaging | Other teams | `ServersWorker` and `MessagingWorker` (stubs) |
-| Streaming / VOIP: terminate calls | Voice (part of Servers) | Other team | `VoiceWorker` (stub) |
+| User Management: markér som bannet og ugyldiggør sessions | Profiles | Vores team | `apps/Profile-Microservice` (rigtig) og `SessionsBanHandler` (stub) |
+| Channel: fjern fra kanaler og skriv systembesked | Servers (memberships), Messaging | Andre teams | `SuspendMembershipHandler`, `PostSystemMessageHandler` (stubs) |
+| Streaming/VOIP: afslut kald | Voice (del af Servers) | Andet team | `TerminateCallHandler` (stub) |
 
-All stubs live in `apps/Servers-Stub`. They are small background workers that behave like the real services over RabbitMQ, so the saga can be demonstrated end to end. Their state is in memory.
+Alle stubs ligger i `apps/Servers-Stub`. Handlers i `Handlers/` tager ban-forløbet (Rebus), og fire background workers tager unban-forløbet (EasyNetQ). Deres tilstand ligger i hukommelsen.
 
-**Simplifications (see section 9):** the real `Auth-Service` does not consume ban events, so `SessionWorker` only simulates session revocation. "Channel membership" is modelled as one membership per user in `ServersWorker`.
+**Forenklinger (se afsnit 9):** den rigtige Auth-Service modtager ingen ban-events, så tilbagekaldelse af sessions simuleres kun med en loglinje. Membership og voice-adgang simuleres også: der er ingen rigtige kanaler eller kald.
 
-## 2. The saga
+## 2. Sagaen
 
 ```mermaid
 flowchart LR
-    API[POST /api/profiles/id/ban] --> S1[Step 1 Profile<br/>IsBanned = true]
-    S1 -- UserBannedEvent --> S2[Step 2 Servers<br/>suspend membership]
-    S1 -- UserBannedEvent --> SE[Sessions<br/>revoke sessions, refuse login]
-    S2 -- MembershipSuspendedEvent --> PV{{Pivot}}
-    PV --> S3[Step 3 Voice<br/>block access + terminate call<br/>retry]
-    PV --> MSG[Messaging<br/>post system message]
-    S3 -- CallTerminatedEvent --> DONE[Done]
-    S2 -. MembershipSuspensionFailedEvent .-> C1[Compensate step 1<br/>Profile: Unban]
-    S2 -. MembershipSuspensionFailedEvent .-> C2[Sessions: allow login again]
-    S3 -. CallTerminationFailedEvent .-> AL[Needs intervention<br/>ban stays]
+    API["POST /api/profiles/id/ban"] --> S1["Trin 1 Profile<br/>IsBanned = true"]
+    S1 -->|UserBannedEvent| SAGA["BanSaga"]
+    S1 -->|UserBannedEvent| SE["Sessions<br/>tilbagekald sessions"]
+    SAGA -->|SuspendMembership| S2["Trin 2 Servers<br/>suspendér membership"]
+    S2 -->|MembershipSuspendedEvent| PV{{"Pivot"}}
+    S2 -->|MembershipSuspendedEvent| MSG["Messaging<br/>systembesked"]
+    PV -->|TerminateCall| S3["Trin 3 Voice<br/>afslut kald med retry"]
+    S3 -->|CallTerminatedEvent| DONE["Completed"]
+    S2 -.->|MembershipSuspensionFailedEvent| C1["Compensation<br/>BanSaga kalder Unban"]
+    S2 -.->|MembershipSuspensionFailedEvent| C2["Sessions<br/>tillad login igen"]
+    S3 -.->|CallTerminationFailedEvent| AL["NeedsIntervention<br/>banen bliver stående"]
 ```
 
-| Step | Service | Action | Compensation | Reversible? | Type |
+| Trin | Service | Handling | Compensation | Kan det fortrydes? | Type |
 |---|---|---|---|---|---|
-| 1 | Profile | Mark profile banned (`IsBanned`, `BannedAt`) | Unban (`IsBanned = false`) | Yes | Compensable |
-| 1b | Sessions (stub) | Revoke sessions, refuse new logins | Allow login again. Old sessions stay revoked, the user must log in again | Almost: old sessions cannot be revived | Compensable |
-| 2 | Servers | Set membership to `suspended` (rows are kept, not deleted) | Set membership back to `active` | Yes, because no data is deleted | Compensable (last one before the pivot) |
-| 2b | Messaging (stub) | Post system message "user was removed" | Delete the system message. Some participants may already have seen it | Partly | Compensable |
-| 3 | Voice | Block voice access, then terminate the active call (retry) | Restore voice access and inform participants | **No**: the call is gone for good | Retryable |
+| 1 | Profile | Markér profilen som bannet (`IsBanned`, `BannedAt`) | `Unban` | Ja | Compensable |
+| 1b | Sessions (stub) | Tilbagekald sessions og afvis nye logins | Tillad login igen. Gamle sessions forbliver tilbagekaldt. | Næsten: gamle sessions kan ikke genoplives | Compensable |
+| 2 | Servers (stub) | Suspendér membership (i designet bevares rækkerne) | Genaktivér membership | Ja, fordi ingen data slettes | Compensable (sidste før pivot) |
+| 2b | Messaging (stub) | Systembesked "user was removed" | Slet beskeden. Nogle deltagere kan have set den. | Delvist | Compensable |
+| 3 | Voice (stub) | Afslut det aktive kald (retry). Blokering af voice-adgang er en del af designet, men stubben har intet trin for det. | Giv adgang igen og informér deltagerne | **Nej**: kaldet er væk | Retryable |
 
 ## 3. Events
 
-All events are in `Shared/Bizcord.Shared/Events`. Names are past tense: an event is a fact that has happened. Every event carries a correlation id (`BanId` / `UnbanId`) so one saga can be followed across services.
+Alle events ligger i `Shared/Bizcord.Shared/Events`. Navnene står i datid, fordi et event er noget, der er sket. Hvert event har et correlation id (`BanId` eller `UnbanId`), så et forløb kan følges på tværs af services. De to commands, `SuspendMembership` og `TerminateCall`, er beskrevet i [saga-task02.md](saga-task02.md#2-beskeder).
 
-| Event | Published by | Consumed by | Meaning |
-|---|---|---|---|
-| `UserBannedEvent` | Profile (ban endpoint) | Servers, Sessions, Profile (state tracker) | Step 1 succeeded |
-| `MembershipSuspendedEvent` | Servers | Voice, Messaging, Profile (state tracker) | Step 2 succeeded |
-| `MembershipSuspensionFailedEvent` | Servers | Profile (unban + state), Sessions | Step 2 failed on a business rule, so compensate step 1 |
-| `CallTerminatedEvent` | Voice | Profile (state tracker) | Step 3 succeeded, saga complete |
-| `CallTerminationFailedEvent` | Voice | Profile (state tracker) | Step 3 gave up after all attempts, needs a human |
-| `UserUnbannedEvent` | Profile (unban endpoint) | Servers, Sessions | A moderator lifted the ban, so compensate the other steps |
-| `MembershipReactivatedEvent` | Servers | Voice, Messaging | Membership active again |
+| Event | Publiceres af | Modtages af | Betydning | Transport |
+|---|---|---|---|---|
+| `UserBannedEvent` | Profile (ban-endpoint) | `BanSaga`, Sessions | Trin 1 lykkedes | Rebus |
+| `MembershipSuspendedEvent` | Servers | `BanSaga`, Messaging | Trin 2 lykkedes | Rebus |
+| `MembershipSuspensionFailedEvent` | Servers | `BanSaga`, Sessions | Trin 2 fejlede på en forretningsregel, kompensér trin 1 | Rebus |
+| `CallTerminatedEvent` | Voice | `BanSaga` | Trin 3 lykkedes, sagaen er færdig | Rebus |
+| `CallTerminationFailedEvent` | Voice | `BanSaga` | Trin 3 gav op efter alle forsøg, et menneske skal kigge på det | Rebus |
+| `UserUnbannedEvent` | Profile (unban-endpoint) | Servers, Sessions | En moderator har ophævet banen | EasyNetQ |
+| `MembershipReactivatedEvent` | Servers | Voice, Messaging | Membership er aktivt igen | EasyNetQ |
 
-When step 2 fails, Profile unbans directly in `MembershipSuspensionFailedHandler` and does **not** publish `UserUnbannedEvent`. Servers never suspended the membership, so there is nothing for it to reactivate. Sessions reacts to `MembershipSuspensionFailedEvent` itself.
+Når trin 2 fejler, kalder `BanSaga` selv `Unban` og publicerer **ikke** `UserUnbannedEvent`. Servers har aldrig suspenderet noget, så der er intet at genaktivere. Sessions reagerer selv på `MembershipSuspensionFailedEvent`.
 
-## 4. The four analysis questions
+## 4. De fire analysespørgsmål
 
-### 4.1 Consistency guarantees and coupling
-- The saga gives **eventual consistency**, not atomicity (Newman p. 183). Each step is a local ACID transaction in its own service.
-- There is **no isolation** between steps. While the saga runs, a user can be banned in Profile but still a member in Servers. `IsBanned` in Profile is the single source of truth, and Servers follows it.
-- Coupling is kept low: services only share event contracts in `Shared`. Profile knows nothing about Servers (design rule in `analysis-and-design.md`).
+### 4.1 Konsistens og kobling
 
-### 4.2 Orchestration vs. choreography
-**Task 01 implementation: choreography.** In Task 02 the same scenario was rebuilt as an orchestrated saga with Rebus (see `saga-task02.md`). The analysis below is for the choreography version.
-- Newman (p. 195): one team owning the whole saga is fine with orchestration; with **several teams** he prefers choreography. Here Profile is ours, while Servers and Messaging belong to other teams.
-- Services react to events and no service knows the others. No central component can become a single point of failure or absorb domain logic.
-- **Cost:** the process is implicit in the event flow. We mitigate with a correlation id on every event and a state view in Profile (section 5.1).
-- An orchestrator was the alternative: it would give one place for state and for the forward/backward decision, at the price of domain coupling to Servers.
+- Sagaen giver **eventual consistency**, ikke atomicity (Newman s. 183). Hvert trin er en lokal handling i sin egen service.
+- Der er **ingen isolation** mellem trinnene. Mens sagaen kører, kan en bruger være bannet i Profile og stadig være medlem i Servers. `IsBanned` i Profile er den autoritative værdi, som de andre følger.
+- Services deler kun message-kontrakter i `Shared`. I Task 01 kendte Profile intet til Servers. Med orchestration kender Profile nu de to commands og queue-navnet `servers-stub`.
 
-### 4.3 Can it be reversed?
-- Steps 1, 1b and 2: yes (unban, allow login, reactivate). Old sessions cannot be revived.
-- Messaging: the system message can be deleted, but some participants may already have seen it.
-- Step 3: **no**. A terminated call cannot be restored. The compensation is *semantic* (Newman p. 187): give access back and tell the participants (`VoiceWorker` logs "Notify participants" on reactivation).
-- Consequence for the order: the irreversible step is **last** (Newman p. 188: move hard-to-compensate steps later).
+### 4.2 Orchestration eller choreography?
 
-### 4.4 How does it fail?
+**Task 01 brugte choreography.** I Task 02 blev samme scenarie bygget som orchestrated saga med Rebus. Analysen her handler om choreography-versionen og er bevaret som begrundelse for sammenligningen.
 
-| Failure | Kind | Handling |
+- Newman (s. 195): ejer ét team hele sagaen, fungerer orchestration fint. Med **flere teams** foretrækker han choreography. Her er Profile vores, mens Servers og Messaging tilhører andre teams.
+- Services reagerer på events og kender ikke hinanden. Ingen central komponent bliver et single point of failure eller samler domænelogik.
+- **Prisen:** processen er implicit i event-flowet. Det blev afhjulpet med correlation id på alle events og en tilstandsvisning i Profile.
+- Alternativet var en orchestrator, som samler tilstand og beslutningen om fremad eller tilbage ét sted, mod domain coupling til Servers. Det er det valg, Task 02 traf ([begrundelse](saga-task02.md#4-designvalg)).
+
+### 4.3 Kan det fortrydes?
+
+- Trin 1, 1b og 2: ja (`Unban`, tillad login, genaktivér). Gamle sessions kan ikke genoplives.
+- Messaging: systembeskeden kan slettes, men nogle kan have set den.
+- Trin 3: **nej**. Et afsluttet kald kan ikke genskabes. Compensation er *semantisk* (Newman s. 187): giv adgang igen og fortæl det til deltagerne (`VoiceWorker` logger `Notify participants` ved genaktivering).
+- Konsekvens for rækkefølgen: det irreversible trin ligger **sidst** (Newman s. 188).
+
+### 4.4 Hvordan fejler det?
+
+| Fejl | Type | Håndtering |
 |---|---|---|
-| User does not exist | Business | `404 NotFound`, saga does not start |
-| User already banned | Business | `409 Conflict`, saga does not start |
-| Servers refuses to suspend membership | Business | `MembershipSuspensionFailedEvent` → Profile unbans, Sessions allows login (**backward recovery**) |
-| Voice call termination times out | Technical | Retry with exponential backoff, 1 s then 2 s then 4 s (**forward recovery**) |
-| All 4 attempts fail | Technical | `ALERT` log and `CallTerminationFailedEvent`. State becomes `NeedsIntervention`. The ban **stays** |
-| RabbitMQ unreachable at publish | Technical | Publish times out after 5 s (existing `MessageClient`), error propagates |
+| Brugeren findes ikke | Forretning | `404`, sagaen starter ikke |
+| Brugeren er allerede bannet | Forretning | `409`, sagaen starter ikke |
+| Saga-bussen er ikke klar | Teknisk | `503`, profilen ændres ikke |
+| Servers vil ikke suspendere | Forretning | `MembershipSuspensionFailedEvent`: sagaen unbanner, Sessions tillader login (**backward recovery**) |
+| Voice får timeout | Teknisk | Retry med exponential backoff: 1 s, 2 s, 4 s (**forward recovery**) |
+| Alle 4 forsøg fejler | Teknisk | `ALERT` i loggen og `CallTerminationFailedEvent`. Tilstand `NeedsIntervention`. Banen **bliver stående**. |
+| RabbitMQ forsvinder ved publish | Teknisk | `ban` svarede 500, og profilen stod som bannet uden saga ([målt](reliability.md#målt-30-11-2026)) |
+| Queue `servers-stub` findes ikke | Teknisk | Sagaen kommer ikke videre ([beskrivelse](saga-task02.md#kendte-begrænsninger--ikke-verificeret)) |
 
-A saga handles *business* failures. Technical failures are handled with timeouts and retries (Newman p. 185).
+En saga håndterer *forretningsfejl*. Tekniske fejl håndteres med timeouts og retries (Newman s. 185).
 
-## 5. Pivot, recovery and saga state
+## 5. Pivot, recovery og saga state
 
-- **Pivot:** the point where step 2 has succeeded. After that, we only move forward.
-- **Backward recovery** (compensate): used when step 2 fails on a business rule.
-- **Forward recovery** (retry): used for the voice step. Termination is **idempotent**, so ending a call that is already gone is not an error.
-- **Hard question: "if the ban succeeds but voice termination fails, is the user banned?"** Yes. The ban is a moderator's decision and is already committed. A technical failure in Voice must not undo it. The system is then in the state "banned, membership suspended, call possibly still active". Voice publishes `CallTerminationFailedEvent`, the state becomes `NeedsIntervention`, and an operator alert is logged.
-- **What do you tell the other participants?** When voice access is restored, `VoiceWorker` states that the previous call was ended and will not resume.
+- **Pivot:** når trin 2 er lykkedes. Derefter går sagaen kun fremad.
+- **Backward recovery** (compensation): bruges, når trin 2 fejler på en forretningsregel.
+- **Forward recovery** (retry): bruges til voice-trinnet. Designet forudsætter, at afslutning af et kald er **idempotent**: det er ikke en fejl at afslutte et kald, der allerede er væk. Stubben har intet rigtigt kald, så egenskaben er ikke efterprøvet.
+- **Det svære spørgsmål: er brugeren bannet, hvis ban lykkes, men voice-afslutningen fejler?** Ja. Banen er en moderators beslutning og er allerede gennemført. En teknisk fejl i Voice må ikke ophæve den. Systemet står så som "bannet, membership suspenderet, kaldet er muligvis stadig aktivt". Voice publicerer `CallTerminationFailedEvent`, tilstanden bliver `NeedsIntervention`, og der logges en fejl.
+- **Hvad får de andre deltagere at vide?** Når voice-adgangen genoprettes, logger `VoiceWorker`, at det tidligere kald er afsluttet og ikke genoptages.
 
-### 5.1 Saga state view
-Profile builds a state per `BanId` from the events (a projection, Newman p. 193-194). It is readable with `GET /api/bans/{banId}`.
+### 5.1 Visning af saga state
 
-| State | Set by |
+Profile har en tilstand pr. `BanId` (en projection, Newman s. 193-194), som læses med `GET /api/bans/{banId}`. I Task 01 byggede tracking handlers den ud fra events. Nu skriver `BanSaga` den.
+
+| Tilstand | Sættes ved |
 |---|---|
 | `Started` | `UserBannedEvent` |
 | `Suspended` | `MembershipSuspendedEvent` |
 | `Completed` | `CallTerminatedEvent` |
-| `Compensated` | `MembershipSuspensionFailedEvent` (after the unban) |
+| `Compensated` | `MembershipSuspensionFailedEvent` (efter `Unban`) |
 | `NeedsIntervention` | `CallTerminationFailedEvent` |
 
-`BanSagaTracker` only moves a state forward (`Started` then `Suspended` then a final state) and never overwrites a final state. A late or duplicated message therefore cannot corrupt the state. The state is in memory (see section 9).
+`BanSagaTracker` flytter kun en tilstand fremad (`Started`, `Suspended`, sluttilstand) og overskriver aldrig en sluttilstand. En forsinket besked eller en dublet kan derfor ikke rulle tilstanden tilbage. Tilstanden ligger i hukommelsen.
 
 ## 6. Idempotency
 
-Messages are delivered at least once, so duplicates are possible.
-- `Ban` on an already banned user returns `AlreadyBanned` and changes nothing.
-- `Unban` can run repeatedly with the same result.
-- Setting a membership to `active`/`suspended`, a voice-block flag and a login-block flag are repeatable operations.
-- `MessagingWorker` ignores a second `MembershipSuspendedEvent` for the same user.
-- Retried voice termination is safe to repeat.
+Man må regne med, at beskeder kan leveres mere end én gang.
 
-## 7. Test configuration (stub switches)
+- `ban` på en bannet profil returnerer `AlreadyBanned` (409) og ændrer intet.
+- `Unban` kan køre flere gange med samme resultat.
+- Stubbens flag for voice-blokering og login-blokering kan sættes flere gange.
+- `PostSystemMessageHandler` ignorerer en ny `MembershipSuspendedEvent` for samme bruger.
+- `BanSaga` ignorerer en dublet af `MembershipSuspendedEvent`, men har ikke et tilsvarende tjek for `UserBannedEvent` ([detaljer](saga-task02.md#6-idempotency-og-fejl)).
 
-| Setting | Effect |
+## 7. Testkonfiguration (stub switches)
+
+| Indstilling | Virkning |
 |---|---|
-| `Stub__FailSuspension=true` | Servers refuses suspension (simulated business failure) |
-| `Stub__VoiceFailures=N` | The first N voice termination attempts throw a simulated `TimeoutException` |
+| `Stub__FailSuspension=true` | Servers afviser suspendering (simuleret forretningsfejl) |
+| `Stub__VoiceFailures=N` | De første N forsøg på at afslutte kaldet kaster en simuleret `TimeoutException` |
 
-## 8. Test results
+## Sådan kører og verificerer du det
 
-These were **manual end-to-end runs** against RabbitMQ with `Servers-Stub` running. There are no automated tests for the saga in the repository.
+Brug trinnene i [saga-task02.md](saga-task02.md#sådan-kører-du-det) og [testing-guide.md, afsnit 5.6](testing-guide.md#56-saga-ban-af-en-bruger-uge-46). De gælder den nuværende Rebus-version. Choreography-versionen kan kun køres fra git-historikken.
 
-| Test | Setup | Result |
+## 8. Testresultater fra Task 01 (historiske)
+
+Det var **manuelle end-to-end-kørsler** mod RabbitMQ med `Servers-Stub`, udført på **choreography-versionen**. Resultater for den nuværende kode står i [saga-task02.md](saga-task02.md#testresultater).
+
+| Test | Opsætning | Resultat |
 |---|---|---|
-| A | Servers succeeds | `isBanned = true`, Servers received `UserBannedEvent` |
-| B | `FailSuspension=true` | `isBanned = false` after compensation |
-| C1 | Ban twice | `409 Conflict` |
-| C2 | Ban unknown id | `404 NotFound` |
-| D | `VoiceFailures=2` | Attempts 1 and 2 fail (waits 1 s and 2 s), attempt 3 succeeds, `isBanned = true` |
-| E | `VoiceFailures=4` | `ALERT ... Manual intervention required`, no `CallTerminatedEvent`, `isBanned = true` |
-| F | Ban, then unban | `isBanned = false`; Servers reactivates, Voice restores access and notifies participants |
-| G | Unban unknown id | `404 NotFound` |
+| A | Servers lykkes | `isBanned = true`, Servers modtog `UserBannedEvent` |
+| B | `FailSuspension=true` | `isBanned = false` efter compensation |
+| C1 | Ban to gange | `409 Conflict` |
+| C2 | Ban af ukendt id | `404 NotFound` |
+| D | `VoiceFailures=2` | Forsøg 1 og 2 fejlede (1 s og 2 s pause), forsøg 3 lykkedes, `isBanned = true` |
+| E | `VoiceFailures=4` | `ALERT ... Manual intervention required`, ingen `CallTerminatedEvent`, `isBanned = true` |
+| F | Ban og derefter unban | `isBanned = false`. Servers genaktiverede, Voice gav adgang og informerede deltagerne. |
+| G | Unban af ukendt id | `404 NotFound` |
 
-The scenarios were re-run on the Rebus version in Task 02, including Sessions, Messaging and `GET /api/bans/{banId}`. The results are in `saga-task02.md`, section 8.
+## 9. Kendte begrænsninger / ikke verificeret
 
-## 9. Limitations and future work
-
-- **Session invalidation** is simulated by `SessionWorker`. The real `Auth-Service` does not consume ban events, so tokens that are already issued are not revoked.
-- **Messaging** is a stub that only logs the system message.
-- **Servers, Voice, Messaging and Sessions are stubs** with in-memory state.
-- **Profiles and saga state are in memory** (known failure point F3 in `FAILURE-POINTS.md`). A restart loses both.
-- **Not atomic:** the ban is saved and then the event is published. If publishing fails, the ban stands but the saga does not continue. A durable **outbox** is the fix (known failure point F4).
-- The saga state is one enum value per saga, not one flag per step with timestamps.
-- The unban endpoint does not check whether the user was banned, so a repeated unban publishes `UserUnbannedEvent` again. This is harmless because all handlers are idempotent.
+- **Sessions** simuleres af stubben. Auth-Service modtager ingen ban-events, så udstedte tokens tilbagekaldes ikke. De gælder, til de udløber.
+- **Messaging, Servers, Voice og Sessions er stubs** med tilstand i hukommelsen.
+- **Profiler og saga state ligger i hukommelsen** (F3 og F9 i [FAILURE-POINTS.md](../apps/Profile-Microservice/FAILURE-POINTS.md)).
+- **Ikke atomisk:** ban gemmes, før eventet publiceres. Fejler publish, bliver banen stående uden saga. Det kræver durable storage og outbox (F10).
+- Read modellen gemmer én værdi pr. saga uden tidsstempler pr. trin.
+- `unban` tjekker ikke, om brugeren var bannet, så et gentaget unban publicerer `UserUnbannedEvent` igen. Stubbens unban-handlers tåler gentagelsen.
+- Sidehenvisningerne til Newman er ikke kontrolleret mod bogen i forbindelse med oversættelsen.
+- Der er ingen automatiske tests af sagaen.

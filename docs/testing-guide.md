@@ -18,7 +18,7 @@ Alle kommandoer er til **PowerShell** og køres fra **repo-roden**. `curl.exe` b
   | `UNPRIVILEGED_SECRET` | Secret til Auth-klienten `unprivileged` (rollen viewer). |
   | `PROFILE_SVC_VAULT_PASSWORD` | Password til Vault-brugeren `profile-svc`. |
 
-- Vault skal være initialiseret og låst op, med hemmeligheden `secret/bizcord/profile`, policyen `profile-read` og userpass-brugeren `profile-svc`. Trinnene til at sætte det op står ikke i denne guide.
+- Vault skal være initialiseret og låst op, med hemmeligheden `secret/bizcord/profile`, policyen `profile-read` og userpass-brugeren `profile-svc`. Trinnene til at sætte det op står i [vault-setup.md](vault-setup.md).
 - Alle tests nedenfor, undtagen afsnit 4 (automatiske tests), kræver, at hele opsætningen kører:
 
 ```powershell
@@ -136,7 +136,7 @@ Invoke-RestMethod http://localhost:8000/api/bans/$($ban.banId) -Headers $h
 curl.exe -s -o NUL -w "%{http_code}" -X POST -H "Authorization: Bearer $tok" http://localhost:8000/api/profiles/$($p.id)/unban
 ```
 
-Forventet: ban giver 202 med et `banId` (kommer der 503, så vent på, at saga-bussen er startet, se faldgrube 4). `/api/bans/{banId}` giver 200 med en tilstand. Uden stubben kørende er tilstanden `Started`. Unban giver 202.
+Forventet: ban giver 202 med et `banId` (kommer der 503, så vent på, at saga-bussen er startet, se faldgrube 4). `/api/bans/{banId}` giver 200 med en tilstand. Er stubben stoppet, men køen `servers-stub` findes, er tilstanden `Started`. Kør stubben mindst én gang, **før** første `ban`: findes køen ikke, kommer sagaen ikke videre, og `ban` kan svare 500, selv om profilen bliver bannet (se [saga-task02.md](saga-task02.md#kendte-begrænsninger--ikke-verificeret)). Unban giver 202.
 
 ### 5.2 Authorization (uge 43, task 2)
 
@@ -187,7 +187,7 @@ Start-Sleep -Seconds 60
 curl.exe -s -o NUL -w "%{http_code}" -X POST -H "Authorization: Bearer $tok" http://localhost:8000/api/profiles/$($p.id)/ban
 ```
 
-Forventet: tallet er 2 (én fra første opstart, hvor RabbitMQ var oppe, og én efter genopretningen). Ban giver nu 202.
+Forventet: tallet er 2 (én fra første opstart, hvor RabbitMQ var oppe, og én efter genopretningen). Ban giver nu 202, forudsat at køen `servers-stub` findes (kør stubben først, se afsnit 5.1).
 
 **Data forsvinder ved genstart (fejlpunkt F3).** Profiler ligger i hukommelsen:
 
@@ -330,7 +330,7 @@ Fjern stub-indstillingerne mellem tests:
 Remove-Item Env:Stub__FailSuspension, Env:Stub__VoiceFailures -ErrorAction SilentlyContinue
 ```
 
-Begrænsninger, der ikke er testet: Profile nede midt i en saga, dobbeltlevering af samme besked, og første opstart uden køen `servers-stub`.
+Begrænsninger, der ikke er testet: Profile nede midt i en saga og dobbeltlevering af samme besked. Opstart uden køen `servers-stub` er testet 30-11-2026 og fejler (se [saga-task02.md](saga-task02.md#kendte-begrænsninger--ikke-verificeret)). Start derfor altid stubben før første `ban`.
 
 ### 5.7 Logging med Fluentd (uge 47, task 1)
 
@@ -358,7 +358,7 @@ curl.exe -s "http://localhost:9200/bizcord-logs-*/_count"
 curl.exe -s "http://localhost:9200/bizcord-logs-*/_count?q=attrs.logsource:profile"
 ```
 
-Forventet: de to tal er ens. Er totalen større, indeholder indekset også poster, der ikke kommer fra Profile (for eksempel Fluentds egne `fluent.*`-events). Notér det i dokumentationen. Søg ikke efter ordene "rabbitmq" eller "elasticsearch" i Fluentds egen log, for startlinjerne nævner dem og giver falske fund.
+Forventet med den nuværende `fluent.conf`: totalen er større, fordi Fluentds egne `fluent.*`-events ikke filtreres fra (se [sidecar-dokumentet](Sidecar%20-%20Logging%20med%20Fluentd.md#kendte-begrænsninger--ikke-verificeret)). Søg ikke efter ordene "rabbitmq" eller "elasticsearch" i Fluentds egen log, for startlinjerne nævner dem og giver falske fund.
 
 **Ingen løkke:** Antallet af linjer i Fluentds log må ikke vokse uden nye kald:
 
@@ -427,5 +427,6 @@ Forventet: alle containere kører, og Profile startes igen i compose.
 
 ## 7. Hvad er verificeret hvornår
 
-- **26/11-2026:** de automatiske tests (afsnit 4, 5 kørsler i træk med `exit 0`) og afsnit 5.3: Profile starter uden RabbitMQ i compose (genopbygget image), og saga-bussen starter efter genopretning. At `ban` giver 503, mens bussen ikke er klar, er set ved `dotnet run` mod Profile og ikke gentaget gennem gatewayen.
-- Resten er kørt tidligere i projektet (saga: se `docs/saga-task02.md`), men er ikke gentaget efter ændringen af Rebus-opstarten.
+- **26/11-2026:** de automatiske tests (afsnit 4, 5 kørsler i træk med `exit 0`) og afsnit 5.3: Profile starter uden RabbitMQ i compose (genopbygget image), og saga-bussen starter efter genopretning. At `ban` giver 503, mens bussen ikke er klar, var på det tidspunkt kun set ved `dotnet run` mod Profile.
+- **30-11-2026:** alle 14 automatiske tests bestod. Gateway-routing og authorization, 503/202 på `ban` gennem gatewayen, udfald af RabbitMQ efter opstart, fejlstien for saga-bussen (exit code 1 og genstart), saga-scenarierne og eksempler på GraphQL er målt i en [separat compose-opsætning uden Vault](README.md#hvordan-der-er-verificeret-30-11-2026). Filteret i afsnit 5.7 er tjekket på de eksisterende indekser.
+- Vault-testene (afsnit 5.5) er ikke gentaget 30-11-2026.

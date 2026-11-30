@@ -1,60 +1,85 @@
-# Analysis & Design: Profile Microservice (Bizcord)
+# Analyse og design: Profile-mikroservicen (Bizcord)
 
-## 1. Domain and context
+## 1. Domæne og context
 
-Bizcord is a Discord-like real-time communication platform (backend only). The overall
-scope is real-time communication, channel management, user profiles and engagement. Each
-team owns one bounded context. **Our bounded context is User Profiles.** See
-`diagrams/Bizcord microservices DDD.drawio` for the coarse system overview (Servers,
-Profiles, Messaging).
+Bizcord er en Discord-lignende platform til realtidskommunikation (kun backend). Det samlede scope er realtidskommunikation, kanaler, brugerprofiler og engagement. Hvert team ejer én bounded context. **Vores bounded context er User Profiles.** Se `diagrams/Bizcord microservices DDD.drawio` for den overordnede opdeling (Servers, Profiles, Messaging).
 
-## 2. Responsibility
+## 2. Ansvar
 
-The Profile microService is responsible for user profiles and their friend list: creating,
-reading, updating and deleting profiles, and keeping simple profile activity data up to date.
+Profile-mikroservicen ejer brugerprofiler og, i det overordnede design, deres venneliste: oprettelse, læsning, opdatering og sletning af profiler samt simple aktivitetsdata. Den ejer også, om en profil er bannet.
 
-The Messaging microService is for Communication between Profiles, it does not own profiles or handle profiles. 
-it just gets absolute minimum info required from the Profile microservice to handle messaging between Profiles.
+Vennelisten er endnu ikke en funktion: entiteten `Friend` og feltet `Profile.Friends` findes, men ingen endpoints eller GraphQL-felter bruger dem.
 
-Servers Utilise Messaging microservice to write between multible people on a server, and gets Profile Info from the Profile microservice in the same way as Messaging microService.
-Servers know what User ID's is on a server, and from there is the only thing that controls everything in a server.
+I det overordnede design står Messaging for kommunikation mellem profiler. Messaging ejer og håndterer ikke profiler, men får kun de nødvendige oplysninger fra Profile.
+
+Servers bruger Messaging til, at flere personer kan skrive sammen på en server, og får profiloplysninger fra Profile på samme måde som Messaging. Servers ved, hvilke bruger-id'er der er på en server, og styrer alt i en server.
+
+Messaging og Servers implementeres ikke i dette repo. De er repræsenteret af kontrakter i `Shared` og af stubben `apps/Servers-Stub`.
 
 ## 3. Data ownership
 
-Note that the following is our first iteration and can change in the future and is a very coaurse and minimalistic representation of the final product.
+Dette er en tidlig, grov og minimal udgave af datamodellen, som kan ændre sig.
 
-Profile:
+### Profiles (implementeret i hukommelsen)
 
-| Data | Owner | Notes |
-|------|-------|-------|
-| Profile (id, displayName, createdAt, lastMessageAt) | Profiles | Single source of truth |
-| Friend (id, displayName, createdAt) | Profiles | Entity to avoid recursive data |
+| Data | Ejer | Noter |
+|---|---|---|
+| Profile (`Id`, `DisplayName`, `CreatedAt`, `LastMessageAt`, `IsBanned`, `BannedAt`, `Friends`) | Profiles | Single source of truth. `ProfileDto` udstiller `id`, `createdAt`, `displayName` og `isBanned`. |
+| Friend (`Id`, `DisplayName`, `CreatedAt`) | Profiles | Egen entitet for at undgå rekursive data. Ikke i brug endnu. |
 
-Messaging:
+Data ligger i en `ConcurrentDictionary` i `ProfileService` og går tabt ved genstart. Der er ingen database.
 
-| Data | Owner | Notes |
-|------|-------|-------|
-| Message (id, SenderID, ChatID, MessageBody, CreatedAt) | Messaging | Individual message belonging to a chat |
-| Chat (id, CreatedByID, RecipientID, ServerID) | Messaging | Represents either a private conversation or a server conversation (SQL CHECK constraint)|
+### Messaging (design, ikke implementeret her)
 
-Server:
+| Data | Ejer | Noter |
+|---|---|---|
+| Message (`id`, `SenderID`, `ChatID`, `MessageBody`, `CreatedAt`) | Messaging | En besked i en chat |
+| Chat (`id`, `CreatedByID`, `RecipientID`, `ServerID`) | Messaging | Enten en privat samtale eller en serversamtale (SQL CHECK constraint) |
 
-| Data | Owner | Notes |
-|------|-------|-------|
-| Server (id, CreatedAt) | Servers | Controls basic information about different servers |
-| Voicechat (id, serverId, Name) | Servers | Servers private copy of a voicechat |
-| Textchat (id, serverId, Name) | Servers |  Servers private copy of a textchat |
-| ServerUsers (id, serverId, UserId) | Servers |  Server's users |
+### Servers (design, ikke implementeret her)
 
-## 4. Boundaries
+| Data | Ejer | Noter |
+|---|---|---|
+| Server (`id`, `CreatedAt`) | Servers | Grundlæggende oplysninger om servere |
+| Voicechat (`id`, `serverId`, `Name`) | Servers | Serverens egen kopi af en voicechat |
+| Textchat (`id`, `serverId`, `Name`) | Servers | Serverens egen kopi af en textchat |
+| ServerUsers (`id`, `serverId`, `UserId`) | Servers | Serverens brugere |
 
-- Profiles knows nothing about messaging or servers.
-- Microservices needs to share as little infomation as possible to ensure high cohesion and loose coupling.
-- No other microservice reads other microservices data/database; access goes through the REST API or events.
+## 4. Grænser
 
-## 5. Interactions
+- Målet er **loose coupling og high cohesion**: mikroservices deler så lidt information som muligt.
+- Ingen mikroservice læser en anden mikroservices data. Adgang sker gennem API eller beskeder.
+- Profile kender ikke de andre services' data eller API'er, men den kender message-kontrakter fra deres domæner: den modtager `MessagePostedEvent`.
+- Ban-sagaen giver en bevidst undtagelse: Profile sender commands (`SuspendMembership`, `TerminateCall`) til queue `servers-stub` ([begrundelse](saga-task02.md#4-designvalg)).
 
-| Direction | Style | What | Why |
-|-----------|-------|------|-----|
-| Synchronous Communication between microservies | REST (sync) | `GET/POST/PUT/DELETE /api/####` | Immediate answer needed (dangerous use as little as possible to avoid coupling)|
-| Asynchronous communication | Publish/subscribe (async) | `MessageClient` | Handling of events that does not need to be handled instantly |
+## 5. Interaktioner
+
+```mermaid
+flowchart LR
+    C["Klient"] -->|"REST og GraphQL"| G["Gateway"]
+    G --> P["Profiles"]
+    M["Messaging (ikke i repoet)"] -.->|MessagePostedEvent| P
+    P -.->|ProfileActivityUpdatedEvent| Q[("RabbitMQ")]
+    P <-.->|"ban-saga og unban"| S["Servers-Stub"]
+```
+
+| Retning | Stil | Hvad | Hvorfor |
+|---|---|---|---|
+| Klient til Profile via gatewayen | Sync (REST og GraphQL) | `/api/profiles`, `/api/bans`, `/internal/profiles`, `/graphql` | Klienten skal have svar med det samme |
+| Mellem mikroservices, sync | REST | Ingen i koden i dag. Auth-Service kaldes af klienten, ikke af Profile. | Bruges så lidt som muligt, fordi det øger koblingen |
+| Mellem mikroservices, async | Publish/subscribe (EasyNetQ via `IMessageClient`) | `MessagePostedEvent`, `ProfileActivityUpdatedEvent`, `UserUnbannedEvent`, `MembershipReactivatedEvent` | Events, der ikke skal håndteres med det samme |
+| Ban-forløbet, async | Rebus: commands og events | Se [saga-task02.md](saga-task02.md#2-beskeder) | Orchestrated saga |
+| Profile til Vault (infrastruktur) | Sync | Secret ved opstart | Se [security-east-west-vault.md](security-east-west-vault.md) |
+
+## 6. Videre læsning
+
+| Emne | Dokument |
+|---|---|
+| Oversigt og ordliste | [README.md](README.md) |
+| Gateway, routing og authorization | [gateway-routing-authorization.md](gateway-routing-authorization.md) |
+| Fejlpunkter og reliability | [reliability.md](reliability.md) |
+| East/West og Vault | [security-east-west-vault.md](security-east-west-vault.md), [vault-setup.md](vault-setup.md) |
+| Saga | [saga-ban-user.md](saga-ban-user.md), [saga-task02.md](saga-task02.md) |
+| Logging | [Sidecar - Logging med Fluentd](Sidecar%20-%20Logging%20med%20Fluentd.md) |
+| GraphQL | [graphql.md](graphql.md) |
+| Tests | [testing-guide.md](testing-guide.md) |

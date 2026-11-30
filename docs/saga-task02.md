@@ -1,9 +1,18 @@
-# Task 02: Saga with Rebus (ban scenario)
+# Task 02: saga med Rebus (ban af en bruger)
 
-Scenario: **a user is banned mid-conversation** (same workflow as Task 01, see `saga-ban-user.md`).
-This time the saga is implemented with **Rebus** as an **orchestrated saga** that lives in the Profile service (`apps/Profile-Microservice/src/Sagas/BanSaga.cs`).
+Scenarie: **en bruger bliver bannet midt i en samtale** (samme forløb som i Task 01, se [saga-ban-user.md](saga-ban-user.md)). Her er sagaen implementeret med **Rebus** som en **orchestrated saga** i Profile (`apps/Profile-Microservice/src/Sagas/BanSaga.cs`).
 
-**Note on the assignment text.** The title of Task 02 asks for the saga pattern "using Rebus". The body of the task describes a hand-made message client with a `SagaId`, a `PurchaseSagaState` and an `ISagaStateRepository`. We implemented the Rebus version and mapped the assignment's concepts onto it (section 3). The earlier hand-made choreography from Task 01 is still in git history. Its tracking handlers are still in `Profile-Microservice/src/Handlers` but are **not registered** any more.
+**Om opgaveteksten.** Titlen på Task 02 beder om saga-mønstret "using Rebus". Brødteksten beskriver en hjemmelavet message client med `SagaId`, `PurchaseSagaState` og `ISagaStateRepository`. Vi har implementeret Rebus-versionen og oversat opgavens begreber til den (afsnit 3). Den tidligere choreography fra Task 01 findes i git-historikken. Dens tracking handlers ligger stadig i `apps/Profile-Microservice/src/Handlers`, men er **ikke registreret**.
+
+## Krav-dækning
+
+| Krav | Hvor og hvordan det er opfyldt |
+|---|---|
+| Saga med Rebus | `Sagas/BanSaga.cs`, `Messaging/RebusServiceCollectionExtensions.cs` |
+| Saga state | `Sagas/BanSagaData.cs`, Rebus saga storage (in-memory) |
+| Correlation | `BanSaga.CorrelateMessages` på `BanId` |
+| Compensation | `BanSaga.Handle(MembershipSuspensionFailedEvent)` kalder `Unban` |
+| Fejlhåndtering | Retry i `apps/Servers-Stub/src/Handlers/TerminateCallHandler.cs`, tilstanden `NeedsIntervention` |
 
 ## 1. Design
 
@@ -16,154 +25,210 @@ sequenceDiagram
     participant Sessions
     participant Messaging
 
-    API->>API: IsBanned = true (step 1)
+    API->>API: IsBanned = true (trin 1)
     API-->>Saga: UserBannedEvent (Publish)
     API-->>Sessions: UserBannedEvent (Publish)
     Saga->>Servers: SuspendMembership (Send)
-    alt Servers succeeds
+    alt Servers lykkes
         Servers-->>Saga: MembershipSuspendedEvent (Publish)
         Servers-->>Messaging: MembershipSuspendedEvent (Publish)
         Saga->>Voice: TerminateCall (Send)
-        alt Voice succeeds (retry up to 4 attempts)
+        alt Voice lykkes (højst 4 forsøg)
             Voice-->>Saga: CallTerminatedEvent
-            Note over Saga: state Completed
-        else Voice gives up
+            Note over Saga: Tilstand Completed
+        else Voice giver op
             Voice-->>Saga: CallTerminationFailedEvent
-            Note over Saga: state NeedsIntervention, the ban STAYS
+            Note over Saga: Tilstand NeedsIntervention, banen bliver stående
         end
-    else Servers refuses
+    else Servers afviser
         Servers-->>Saga: MembershipSuspensionFailedEvent (Publish)
         Servers-->>Sessions: MembershipSuspensionFailedEvent (Publish)
-        Note over Saga: Unban the profile, state Compensated
+        Note over Saga: Unban profilen, tilstand Compensated
     end
 ```
 
-The saga makes the decisions: send the next command, compensate, or finish. The participants only do their own work and report what happened.
+Servers, Voice, Sessions og Messaging er handlers i **samme** stub-proces med **én** queue (`servers-stub`). Sagaen træffer beslutningerne: send næste command, kompensér eller afslut. Deltagerne gør kun deres eget arbejde og melder resultatet.
 
-| Step | Who | Action | Compensation |
+| Trin | Hvem | Handling | Compensation |
 |---|---|---|---|
-| 1 | Profile | `IsBanned = true`, publish `UserBannedEvent` (starts the saga) | Unban, done by the saga |
-| 2 | Servers (stub) | Handle `SuspendMembership` | Not needed. If it fails, nothing was suspended |
-| 3 | Voice (stub) | Handle `TerminateCall`, 4 attempts with backoff 1 s, 2 s, 4 s | Semantic only. A terminated call cannot be restored. This is the irreversible step, so it is last |
-| side | Sessions (stub) | Revoke sessions on `UserBannedEvent`, allow login again on `MembershipSuspensionFailedEvent` | same event |
-| side | Messaging (stub) | Post a system message on `MembershipSuspendedEvent` | Delete it on unban (EasyNetQ flow) |
+| 1 | Profile | `IsBanned = true`, publish `UserBannedEvent` (starter sagaen) | `Unban`, udført af sagaen |
+| 2 | Servers (stub) | Håndterer `SuspendMembership` | Ikke nødvendig. Fejler trinnet, er intet suspenderet. |
+| 3 | Voice (stub) | Håndterer `TerminateCall` med 4 forsøg og backoff 1 s, 2 s, 4 s | Kun semantisk. Et afsluttet kald kan ikke genskabes. Det irreversible trin ligger derfor sidst. |
+| side | Sessions (stub) | Logger, at sessions tilbagekaldes ved `UserBannedEvent`, og at login tillades igen ved `MembershipSuspensionFailedEvent` | samme event |
+| side | Messaging (stub) | Registrerer en systembesked ved `MembershipSuspendedEvent` | Slettes ved unban (EasyNetQ-forløbet) |
 
-## 2. Messages
+Stubben simulerer arbejdet. Der tilbagekaldes ikke rigtige sessions, og der gemmes intet suspenderet membership.
 
-All in `Shared/Bizcord.Shared`. Every message carries `BanId` (our saga id) and `UserId`.
+## 2. Beskeder
 
-| Message | Kind | How it is sent | Receiver |
+Alle ligger i `Shared/Bizcord.Shared`. Hver besked har `BanId` (sagaens id) og `UserId`.
+
+| Besked | Type | Afsendelse | Modtager |
 |---|---|---|---|
-| `SuspendMembership` | **Command** (`Commands/`) | `Send`, routed to queue `servers-stub` | Servers |
-| `TerminateCall` | **Command** (`Commands/`) | `Send`, routed to queue `servers-stub` | Voice |
-| `UserBannedEvent` | Event | `Publish` from the ban endpoint | Saga, Sessions |
+| `SuspendMembership` | **Command** (`Commands/`) | `Send`, routet til queue `servers-stub` | Servers |
+| `TerminateCall` | **Command** (`Commands/`) | `Send`, routet til queue `servers-stub` | Voice |
+| `UserBannedEvent` | Event | `Publish` fra ban-endpointet | Saga, Sessions |
 | `MembershipSuspendedEvent` | Event | `Publish` | Saga, Messaging |
 | `MembershipSuspensionFailedEvent` | Event | `Publish` | Saga, Sessions |
 | `CallTerminatedEvent` | Event | `Publish` | Saga |
 | `CallTerminationFailedEvent` | Event | `Publish` | Saga |
 
-A **command** tells one known receiver what to do (`Send`). An **event** announces a fact to whoever is interested (`Publish`/`Subscribe`). Orchestration needs commands, which is the difference to the choreography version (events only).
+En **command** fortæller én kendt modtager, hvad den skal gøre (`Send`). Et **event** oplyser et faktum til dem, der er interesserede (`Publish`/`Subscribe`). Orchestration bruger commands. Det er forskellen til choreography-versionen, der kun brugte events.
 
 ## 3. Saga state
 
-| Assignment | Ours |
+| Opgaven | Vores løsning |
 |---|---|
-| `SagaId` | `BanId` (the domain word for the same idea) |
-| `PurchaseSagaState` | `BanSagaData` (`Sagas/BanSagaData.cs`): `BanId`, `UserId`, `MembershipSuspended`, `CallTerminated`, `IsCompleted`, `IsFailed`, `FailureReason`, `StartedAt`, `CompletedAt` |
-| `ISagaStateRepository` | Rebus saga storage. We use `StoreInMemory()` |
-| "load state, mark step, save" | Rebus does this around every `Handle` call |
+| `SagaId` | `BanId` (domænets ord for det samme) |
+| `PurchaseSagaState` | `BanSagaData` (`Sagas/BanSagaData.cs`): `Id`, `Revision`, `BanId`, `UserId`, `MembershipSuspended`, `CallTerminated`, `IsCompleted`, `IsFailed`, `FailureReason`, `StartedAt`, `CompletedAt` |
+| `ISagaStateRepository` | Rebus saga storage. Vi bruger `StoreInMemory()`. |
+| "load state, mark step, save" | Rebus gør det omkring hvert `Handle`-kald |
 
-How Rebus ties messages to one saga: `CorrelateMessages` declares `config.Correlate<Msg>(m => m.BanId, d => d.BanId)` for each message. Rebus looks up the saga data whose `BanId` equals the message's `BanId`. `IAmInitiatedBy<UserBannedEvent>` means that message creates a new saga. `MarkAsComplete()` ends the saga and removes its data.
+`CorrelateMessages` erklærer `config.Correlate<Msg>(m => m.BanId, d => d.BanId)` for hver besked, så Rebus kan finde den saga, hvis `BanId` matcher. `IAmInitiatedBy<UserBannedEvent>` betyder, at eventet kan oprette en ny saga. `MarkAsComplete()` afslutter sagaen og fjerner dens data.
 
-`GET /api/bans/{banId}` still reads `BanSagaTracker`, a small read model with the states `Started`, `Suspended`, `Completed`, `Compensated`, `NeedsIntervention`. The saga writes to it. It is a deliberate duplicate: Rebus saga data is removed when the saga completes, but the endpoint should still be able to answer afterwards.
+`GET /api/bans/{banId}` læser `BanSagaTracker`, en lille read model med tilstandene `Started`, `Suspended`, `Completed`, `Compensated` og `NeedsIntervention`. Sagaen skriver til den. Dubletten er bevidst: Rebus' saga data fjernes, når sagaen er færdig, men endpointet skal stadig kunne svare. `BanSagaTracker` flytter kun en tilstand fremad og overskriver aldrig en sluttilstand.
 
-## 4. Justify Your Choice
+```mermaid
+stateDiagram-v2
+    [*] --> Started: UserBannedEvent
+    Started --> Suspended: MembershipSuspendedEvent
+    Started --> Compensated: MembershipSuspensionFailedEvent
+    Suspended --> Completed: CallTerminatedEvent
+    Suspended --> NeedsIntervention: CallTerminationFailedEvent
+    Completed --> [*]
+    Compensated --> [*]
+    NeedsIntervention --> [*]
+```
 
-### Why orchestration with Rebus
-- **The assignment asks for Rebus.** A Rebus saga is an orchestrator by nature: one class with its own data that receives the messages and decides what happens next.
-- **The ban has an order and decisions.** Step 2 must succeed before step 3 starts. If step 2 fails we compensate step 1. If step 3 fails we keep the ban and raise an alert. All of this is now in **one class** (`BanSaga`), which can be read top to bottom.
+## 4. Designvalg
 
-### What was harder with choreography (our Task 01 version)
-- The process was **implicit** in a chain of events. To understand a ban you had to read several handlers in several services.
-- The state had to be **rebuilt from the events** (four tracking handlers plus one compensation handler), and the decision to compensate lived in a separate handler. Sessions also had to react to the failure event on its own.
-- To add a step you had to touch the event chain, and it was not obvious where the process ends.
+### Hvorfor orchestration med Rebus
 
-### Where the state lives and why
-- In the **Profile** service, in `BanSagaData`. Profile owns the ban, starts the saga, and the only compensation the saga performs (`Unban`) is a Profile operation. Servers and Voice stay stateless with respect to the saga.
-- It is stored **in memory** (`StoreInMemory()`), which is only suitable for development. After a restart running sagas are lost (consistent with Profile's own in-memory data, failure point F3). A real version needs a persistent saga store.
+- **Opgaven beder om Rebus.** En Rebus-saga er naturligt en orchestrator: én klasse med egne data, der modtager beskederne og bestemmer, hvad der sker.
+- **Ban har en rækkefølge og beslutninger.** Trin 2 skal lykkes, før trin 3 starter. Fejler trin 2, kompenseres trin 1. Fejler trin 3, bliver banen stående, og der logges en fejl. Det står nu i **én klasse** (`BanSaga`), som kan læses fra top til bund.
 
-### The price we accept
-- **Coupling.** Profile now knows the two commands and the queue name `servers-stub` (in `Messaging/RebusServiceCollectionExtensions.cs`). `analysis-and-design.md` says Profile should not know the other services. We accept that for orchestration. The contracts are in `Shared` and the queue name is in one place.
-- **A central owner.** If Profile is down, no ban saga progresses. We did not test this case.
-- **Mixed styles.** The ban runs as an orchestrated Rebus saga. The unban flow and `MessagePostedEvent` still run as events over EasyNetQ. Both share one RabbitMQ.
+### Det, der var sværere med choreography (Task 01)
 
-## 5. Implementation
+- Processen var **implicit** i en kæde af events. For at forstå et ban skulle man læse flere handlers i flere services.
+- Tilstanden skulle **genopbygges ud fra events** (fire tracking handlers og en compensation handler), og beslutningen om compensation lå i en separat handler.
+- Et nyt trin krævede ændringer i event-kæden, og det var ikke tydeligt, hvor processen sluttede.
+
+| Valg | Kontekst | Beslutning | Overvejede alternativer | Konsekvenser og trade-offs |
+|---|---|---|---|---|
+| Orchestration | Rækkefølge og beslutninger skal være synlige. | `BanSaga` styrer forløbet. | Choreography (Task 01). | Samlet logik, men Profile kender nu commands og queue-navnet `servers-stub`. |
+| Sagaen i Profile | Profile ejer ban og den eneste compensation (`Unban`). | State i `BanSagaData` i Profile. | Egen orchestrator-service. | Servers og Voice holder ingen saga state. Er Profile nede, kommer ingen saga videre. |
+| In-memory saga store | Udviklingsmiljø uden database. | `StoreInMemory()`. | Database-baseret saga storage. | Ingen ekstra infrastruktur. Igangværende sagaer går tabt ved genstart (F9). |
+| Egen read model | Saga data slettes ved afslutning. | `BanSagaTracker`. | Beholde saga data. | Status kan læses bagefter. Tilstanden findes to steder og kun i hukommelsen. |
+| Irreversibelt trin sidst | Et afsluttet kald kan ikke genskabes. | Membership før `TerminateCall`. | Afslutte kaldet først. | Compensation er kun nødvendig før pivot. |
+| Retry i handleren | Voice-timeouts er tekniske fejl. | 4 forsøg i `TerminateCallHandler`. | Rebus' egen retry og error queue. | Synlig backoff og et forretningsevent ved opgivelse. Handleren venter i op til 7 s. |
+
+**Blandede stilarter:** ban kører som orchestrated Rebus-saga, mens unban og `MessagePostedEvent` stadig er events over EasyNetQ. Begge bruger samme RabbitMQ.
+
+**Kobling:** [analysis-and-design.md](analysis-and-design.md) har som mål, at Profile kender så lidt som muligt til andre services. Vi accepterer koblingen til to commands og ét queue-navn. Kontrakterne ligger i `Shared`, og queue-navnet står ét sted (`Messaging/RebusServiceCollectionExtensions.cs`).
+
+## 5. Implementering
 
 **Profile** (`apps/Profile-Microservice/src`)
-- `Messaging/RebusServiceCollectionExtensions.cs`: `AddRebusSaga`. RabbitMQ transport with input queue `profile-saga`, `TypeBased()` routing for the two commands, `Sagas(s => s.StoreInMemory())`, and `Subscribe<T>()` for the five events in `onCreated`. Rebus runs as a hosted service, so it starts with the application.
-- `Sagas/BanSaga.cs` and `Sagas/BanSagaData.cs`.
-- `EndPoints/ProfileEndpoints.cs`: `Ban` publishes `UserBannedEvent` with Rebus `IBus.Publish`. `Unban` still publishes with EasyNetQ.
-- Connection settings come from `RABBITMQ_HOST`, `RABBITMQ_USER` and `RABBITMQ_PASSWORD`, as before (the password is read from Vault when Vault is configured).
 
-**Servers-Stub** (`apps/Servers-Stub/src`), one Rebus bus on queue `servers-stub`
-- `Handlers/SuspendMembershipHandler.cs`, `Handlers/TerminateCallHandler.cs` (retry loop kept from the earlier `VoiceWorker`).
-- `Handlers/SessionsBanHandler.cs`, `Handlers/PostSystemMessageHandler.cs` (uses `SystemMessageStore`, shared with `MessagingWorker`).
-- The four workers keep only the unban side on EasyNetQ.
-- The stub simulates four services in one process and one queue. In a real system each service would have its own queue.
+- `Messaging/RebusServiceCollectionExtensions.cs`: `AddRebusSaga` med RabbitMQ transport og input queue `profile-saga`, `TypeBased()` routing af de to commands, `Sagas(s => s.StoreInMemory())` og `Subscribe<T>()` på fem events i `onCreated`.
+- Bussen startes **ikke** af Rebus' egen hosted service. Den er fjernet, og `RebusStartupService` starter bussen i baggrunden, når RabbitMQ kan nås ([reliability.md](reliability.md#opstart-uden-rabbitmq)).
+- `Sagas/BanSaga.cs` og `Sagas/BanSagaData.cs`.
+- `EndPoints/ProfileEndpoints.cs`: `Ban` svarer 503, hvis bussen ikke er klar. Ellers banner den profilen, publicerer `UserBannedEvent` med Rebus' `IBus.Publish` og svarer 202 med `banId`. `Unban` publicerer stadig med EasyNetQ.
+- Forbindelsen bruger `RABBITMQ_HOST`, `RABBITMQ_USER` og `RABBITMQ_PASSWORD` (passwordet kommer fra Vault, når Vault er sat op).
 
-## 6. Idempotency and failures
-- The saga ignores a duplicate `MembershipSuspendedEvent` (`Data.MembershipSuspended`). Messaging ignores a second system message for the same user (`SystemMessageStore.TryAdd`). `Ban` on an already banned user returns `409` and starts no saga.
-- Business failure (Servers refuses): the saga unbans and finishes (backward recovery).
-- Technical failure (Voice timeout): `TerminateCallHandler` retries 4 times with 1 s, 2 s and 4 s delays (forward recovery). It catches the timeout itself, so Rebus' own retry and error queue are **not** exercised by this scenario.
-- A service that is down does not lose the command. It waits in the queue (section 8, test H).
+**Servers-Stub** (`apps/Servers-Stub/src`), én Rebus-bus på queue `servers-stub`
 
-## 7. How to run and verify (Windows, PowerShell, from the repo root)
+- `Handlers/SuspendMembershipHandler.cs` og `Handlers/TerminateCallHandler.cs`.
+- `Handlers/SessionsBanHandler.cs` og `Handlers/PostSystemMessageHandler.cs` (bruger `SystemMessageStore`, som `MessagingWorker` også bruger).
+- De fire workers (`ServersWorker`, `SessionWorker`, `VoiceWorker`, `MessagingWorker`) håndterer kun unban-siden på EasyNetQ.
+- Stubben simulerer fire services i én proces. I et rigtigt system ville hver service have sin egen queue.
 
-1. RabbitMQ: `docker compose up rabbitmq -d`
-2. Stub (first window): `dotnet run --project apps/Servers-Stub/src/ServersStub.csproj`
-3. Profile (second window). It needs three settings, even though the endpoints used here need no token:
-   ```powershell
-   $env:Jwt__SigningKey = "local-test-key-only-for-saga-testing-0123456789"
-   $env:Jwt__Issuer = "bizcord-auth"
-   $env:Jwt__Audience = "internal-api"
-   dotnet run --project apps/Profile-Microservice/src/src.csproj --launch-profile http
-   ```
-4. Third window:
-   ```powershell
-   $p = Invoke-RestMethod -Method Post -Uri http://localhost:5210/api/profiles -ContentType 'application/json' -Body '{"displayName":"Test"}'
-   $ban = Invoke-RestMethod -Method Post -Uri "http://localhost:5210/api/profiles/$($p.id)/ban"
-   Start-Sleep -Seconds 3
-   Invoke-RestMethod "http://localhost:5210/api/bans/$($ban.banId)"
-   Invoke-RestMethod "http://localhost:5210/api/profiles/$($p.id)"
-   ```
-5. Stub switches (set before starting the stub): `$env:Stub__FailSuspension = "true"` and `$env:Stub__VoiceFailures = "N"`.
+## 6. Idempotency og fejl
 
-Environment variables stay set in the PowerShell window until you remove them. Before the next test run `Remove-Item Env:Stub__FailSuspension` and `Remove-Item Env:Stub__VoiceFailures`, otherwise an earlier switch is still active.
+- Sagaen ignorerer en dublet af `MembershipSuspendedEvent` (`Data.MembershipSuspended`). Der findes ikke et tilsvarende tjek for `UserBannedEvent`: leveres det igen, mens sagaen lever, sender koden `SuspendMembership` igen.
+- Messaging ignorerer en ny systembesked til samme bruger (`SystemMessageStore.TryAdd`).
+- `ban` på en allerede bannet profil giver 409 og starter ingen saga.
+- Forretningsfejl (Servers afviser): sagaen kalder `Unban` og slutter (backward recovery).
+- Teknisk fejl (Voice-timeout): `TerminateCallHandler` prøver 4 gange med 1 s, 2 s og 4 s pause (forward recovery). Den fanger selv timeouten, så Rebus' retry og error queue bruges ikke i dette scenarie.
+- En command til en stoppet stub venter i queue, **hvis queue allerede findes** (test H). Findes den ikke, se begrænsningerne.
 
-Only **one** Profile and **one** stub may run. Two instances share the same queues and take messages from each other.
+## Sådan kører du det
 
-## 8. Test results
+Fra repo-roden. Kun **én** Profile og **én** stub må køre ad gangen, ellers deler de beskederne mellem sig.
 
-Manual end-to-end runs against RabbitMQ. "Log" means the console output was captured.
+```powershell
+docker compose stop profilemicroservice
+docker compose up rabbitmq -d
+```
 
-| Test | Setup | Observed |
+Vindue 1, stubben. Start den før første `ban`, så queue `servers-stub` findes:
+
+```powershell
+dotnet run --project apps/Servers-Stub/src/ServersStub.csproj
+```
+
+Vindue 2, Profile. Endpoints, der bruges her, kræver intet token, men servicen kræver JWT-indstillinger for at starte. Nøglen laves tilfældigt til lejligheden:
+
+```powershell
+$env:Jwt__SigningKey = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
+$env:Jwt__Issuer = "bizcord-auth"
+$env:Jwt__Audience = "internal-api"
+dotnet run --project apps/Profile-Microservice/src/src.csproj --launch-profile http
+```
+
+Vent på `Rebus saga bus started.`
+
+## Sådan verificerer du det
+
+Vindue 3:
+
+```powershell
+$p = Invoke-RestMethod -Method Post -Uri http://localhost:5210/api/profiles -ContentType 'application/json' -Body '{"displayName":"Saga"}'
+$ban = Invoke-RestMethod -Method Post -Uri "http://localhost:5210/api/profiles/$($p.id)/ban"
+Start-Sleep -Seconds 10
+Invoke-RestMethod "http://localhost:5210/api/bans/$($ban.banId)"
+Invoke-RestMethod "http://localhost:5210/api/profiles/$($p.id)"
+```
+
+Forventet: `state` er `Completed`, og `isBanned` er `True`.
+
+Stubbens fejlscenarier sættes, før stubben startes: `$env:Stub__FailSuspension = "true"` eller `$env:Stub__VoiceFailures = "N"`. Fjern dem før næste test med `Remove-Item Env:Stub__FailSuspension, Env:Stub__VoiceFailures -ErrorAction SilentlyContinue`. Alle scenarier står i [testing-guide.md, afsnit 5.6](testing-guide.md#56-saga-ban-af-en-bruger-uge-46).
+
+### Testresultater
+
+**Manuelle kørsler 30-11-2026** på den nuværende kode, gennem gatewayen i compose uden Vault ([opsætning](README.md#hvordan-der-er-verificeret-30-11-2026)):
+
+| Test | Opsætning | Resultat |
 |---|---|---|
-| A | Everything succeeds | State `Completed`, `isBanned = true`. Profile log: `Ban saga started ... Sending SuspendMembership.`, `Membership suspended ... Sending TerminateCall.`, `Call terminated ... Saga complete.` Stub log: Sessions revoked, `SuspendMembership` received, system message posted, `TerminateCall` received, call terminated on attempt 1 |
-| B | `Stub__FailSuspension=true` | State `Compensated`, `isBanned = false`. Profile log: `Ban saga started ...`, then a warning `Membership suspension failed ... Profile unbanned (compensated). Saga complete.` Stub log: `Simulated business failure ... Publishing MembershipSuspensionFailedEvent`, Sessions `Login allowed again`. No `System message ... posted` and no `Received TerminateCall` |
-| C1 | Ban the same profile twice | `409 Conflict` |
-| C2 | Ban an unknown id | `404 NotFound` |
-| D | `Stub__VoiceFailures=2` | State `Completed`, `isBanned = true`. Stub log: `attempt 1/4 failed ... Retrying in 00:00:01`, `attempt 2/4 failed ... Retrying in 00:00:02`, then `Call terminated ... on attempt 3` |
-| E | `Stub__VoiceFailures=4` | State `NeedsIntervention`, `isBanned = true`. Profile log: `Ban saga started ...`, `Membership suspended ...`, then an error `Call termination failed ... after 4 attempts ... The ban stays. Manual intervention required.` Stub log: three `Retrying in 1 s / 2 s / 4 s` warnings, then `ALERT ... Manual intervention required` |
-| F | Ban, then unban | State `Completed` after the ban, `isBanned = false` after the unban. Stub log: Servers `Membership is active again`, Sessions `Login allowed again`, Voice `Voice access restored` and `Notify participants`, Messaging `System message ... deleted` |
-| G | Unban an unknown id | `404 NotFound` |
-| H | Stub **not running** when the ban is made | State stays `Started`. When the stub was started, it received the waiting messages and the same ban reached `Completed` |
-| Unit and integration tests | `dotnet test apps/Profile-Microservice/tests` | 9 of 9 pass when no other Profile runs. With a second Profile running, `MessagePostedIntegrationTests` times out. The same happens before the Rebus changes, because both instances share the EasyNetQ queue of `MessagePostedEvent` |
+| A | Alt lykkes | 202, `Completed`, `isBanned = true` |
+| B | `Stub__FailSuspension=true` | `Compensated`, `isBanned = false` |
+| C1 | Ban to gange | 409 |
+| C2 | Ban af ukendt id | 404 |
+| D | `Stub__VoiceFailures=2` | `Completed`. Forsøg 1 og 2 fejlede (1 s og 2 s pause), forsøg 3 lykkedes. |
+| E | `Stub__VoiceFailures=4` | `NeedsIntervention`, `isBanned = true`, `ALERT` i stubbens log |
+| F | Ban og derefter unban | `isBanned = false`. Stubben loggede genaktivering, login, voice og sletning af systembeskeden. |
+| G | Unban af ukendt id | 404. Gentaget unban på samme profil gav 202. |
+| H | Stub stoppet ved ban (queue fandtes) | `Started`. Efter start af stubben blev samme ban `Completed`. |
+| I | Queue `servers-stub` findes ikke | **Fejler**, se nedenfor. |
 
-## 9. Limitations
-- **Saga data is in memory.** A restart of Profile loses running sagas. We have not tested what happens to messages that arrive for a lost saga.
-- **No timeout.** If a reply never arrives (a service is down and never returns), the saga stays in `Started`. Nothing alerts anyone.
-- **No outbox.** The ban is saved first and `UserBannedEvent` is published afterwards. If publishing fails, the ban stands but no saga starts (failure point F4).
-- **Not tested:** a message for an already completed saga, duplicate delivery of the same message, Profile being down during a saga, and a first start where the queue `servers-stub` does not exist yet (in test H the queue already existed from an earlier run of the stub).
-- **Stubs.** Servers, Voice, Sessions and Messaging are stubs with in-memory state. Real session revocation would need `Auth-Service` to consume the event.
-- **The saga state exists twice** (Rebus saga data and `BanSagaTracker`), see section 3.
-- **No automated tests for the saga.** The results above are manual runs.
+**Automatiske tests:** 30-11-2026 bestod 14 af 14 tests i `apps/Profile-Microservice/tests` (`exit 0`). Ingen af dem tester sagaen.
+
+## Kendte begrænsninger / ikke verificeret
+
+- **Queue `servers-stub` skal findes, før der bannes.** Compose starter ikke stubben, så på en ny RabbitMQ findes queue ikke. Målt 30-11-2026:
+  - Det første `ban` svarede 202, men `SuspendMembership` fejlede med `Queue 'servers-stub' does not exist`. Efter 5 forsøg flyttede Rebus beskeden til queue `error` (dead letter).
+  - De efterfølgende `ban`-kald svarede **500**. Profilerne stod alligevel som `isBanned = true`. Loggen viste `AlreadyClosedException` med samme `NOT_FOUND`-fejl. Mekanismen bag er ikke undersøgt nærmere. Nogle af eventene blev publiceret trods 500, for antallet af beskeder i `error` voksede.
+  - Løsningen i praksis er at køre stubben, før der bannes. Vi har ikke testet, om beskeder i `error` kan genafspilles.
+- **Saga data ligger i hukommelsen.** Genstart af Profile mister igangværende sagaer og `BanSagaTracker`. Beskeder til en tabt saga er ikke testet.
+- **Ingen saga-timeout.** Kommer et svar aldrig, bliver sagaen i `Started`, og ingen får besked.
+- **Ingen outbox.** Ban gemmes, før `UserBannedEvent` publiceres (F10). Fejler publish, kan profilen være bannet uden saga ([målt](reliability.md#målt-30-11-2026)).
+- **Ikke testet:** besked til en afsluttet saga, dobbeltlevering og Profile nede midt i en saga.
+- **Stubs.** Servers, Voice, Sessions og Messaging er stubs. Rigtig tilbagekaldelse af sessions ville kræve, at Auth-Service modtog eventet.
+- **Ingen automatiske tests af sagaen.** Resultaterne ovenfor er manuelle kørsler.
+
+## Relaterede filer
+
+- `apps/Profile-Microservice/src/Sagas/`, `Messaging/RebusServiceCollectionExtensions.cs`, `Messaging/RebusStartupService.cs`
+- `apps/Profile-Microservice/src/EndPoints/ProfileEndpoints.cs`, `EndPoints/BanSagaEndpoints.cs`, `Services/BanSagaTracker.cs`
+- `apps/Servers-Stub/src/`
+- `Shared/Bizcord.Shared/Commands/`, `Shared/Bizcord.Shared/Events/`
