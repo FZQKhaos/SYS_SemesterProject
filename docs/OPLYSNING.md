@@ -12,4 +12,4 @@ Username: profile-svc
 Password: DætteÆrÆtP@ssw0rd
 Generated Token’s Policies: profile-read
 
-
+> **Bevidst undtagelse i kursusprojektet:** Vault-init-output og udviklings-credentials ligger committet i repoet (`docs/OPLYSNING.md` og `docs/vault-cluster-vault-….json`). Vault kører kun lokalt (`127.0.0.1`, uden TLS, ingen rigtige data). I en rigtig løsning må init-output, unseal keys og passwords aldrig committes. De skal ligge i en password manager eller et secret store, og Vault skal initialiseres igen, og passwords roteres, hvis de er lækket.
