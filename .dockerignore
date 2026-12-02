@@ -1,4 +1,13 @@
+# Build artifacts
 **/bin
 **/obj
+
+# Version control
 .git
+
+# IDE files
 .vs
+
+# Environment files containing potential secrets
+**/.env
+**/.env.*

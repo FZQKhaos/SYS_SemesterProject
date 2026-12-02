@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: profile-microservice
+  namespace: default
+spec:
+  replicas: 1
+
+  selector:
+    matchLabels:
+      app: profile-microservice
+
+  template:
+    metadata:
+      labels:
+        app: profile-microservice
+
+    spec:
+      containers:
+        - name: profile-microservice
+          image: profile-microservice:lab1
+          imagePullPolicy: Never
+
+          ports:
+            - name: http
+              containerPort: 8080
+
+          env:
+            - name: ASPNETCORE_URLS
+              value: "http://+:8080"
+
+            # RabbitMQ configuration
+            - name: RABBITMQ_HOST
+              value: rabbitmq
+
+            - name: RABBITMQ_USER
+              valueFrom:
+                secretKeyRef:
+                  name: rabbitmq-default-user
+                  key: username
+
+            - name: RABBITMQ_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: rabbitmq-default-user
+                  key: password
+
+            # JWT configuration
+            - name: Jwt__SigningKey
+              valueFrom:
+                secretKeyRef:
+                  name: profile-jwt
+                  key: signing-key
+
+            - name: Jwt__Issuer
+              value: bizcord-auth
+
+            - name: Jwt__Audience
+              value: internal-api
